@@ -38,17 +38,14 @@ warnings.filterwarnings("ignore")
 # Config
 # -----------------------------
 DATA_DIR = (
-    r"C:\Users\Windows\Desktop\progression\progressionADMultistage_asli"
-    r"\data\processed_npy_9slice_clean"
+    r"C:\Users\Windows\Desktop\data\processed_npy_9slice_clean"
 )
 CANONICAL_FOLDS_PATH = (
-    r"C:\Users\Windows\Desktop\progression\progressionADMultistage_asli"
-    r"\data\early_runOnAPASystem\canonical_folds.csv"
+    r"C:\Users\Windows\Desktop\data\early_runOnAPASystem\canonical_folds.csv"
 )
 
 CSV_PATH = (
-    r"C:\Users\Windows\Desktop\progression\progressionADMultistage_asli"
-    r"\data\early_runOnAPASystem\data_9sliceAttention.csv"
+    r"C:\Users\Windows\Desktop\data\early_runOnAPASystem\data_9sliceAttention.csv"
 )
 
 IMG_SIZE = 224
