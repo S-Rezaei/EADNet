@@ -1,0 +1,1906 @@
+import json
+import logging
+import sys
+from datetime import datetime
+
+import optuna
+from optuna.pruners import MedianPruner
+from optuna.samplers import TPESampler
+
+
+import os
+import re
+import copy
+import random
+import warnings
+import gc
+from typing import List, Tuple
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+import timm
+from torchvision import models
+
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    f1_score,
+    roc_auc_score,
+    precision_recall_fscore_support
+)
+from sklearn.preprocessing import label_binarize
+from xgboost import XGBClassifier
+
+warnings.filterwarnings("ignore")
+
+# -----------------------------
+# Config
+# -----------------------------
+DATA_DIR = (
+    r"C:\Users\Windows\Desktop\data\processed_npy_9slice_clean"
+)
+
+CSV_PATH = (
+    r"C:\Users\Windows\Desktop\data\early_runOnAPASystem\data_9sliceAttention.csv"
+)
+
+IMG_SIZE = 224
+BATCH_SIZE = 4
+EPOCHS = 35
+
+SEED = 42
+EARLY_STOPPING_PATIENCE = 12
+N_OUTER_SPLITS = 5
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+PIN_MEMORY = DEVICE.type == "cuda"
+
+LABEL_COLUMN = "AD"
+
+CLASS_NAMES = ["NC", "MCI", "AD"]
+CLASS_TO_IDX = {"NC": 0, "MCI": 1, "AD": 2}
+NUM_CLASSES = len(CLASS_NAMES)
+
+LABEL_MAP = {
+    "0": "NC", "1": "MCI", "2": "AD",
+    0: "NC", 1: "MCI", 2: "AD"
+}
+
+VALID_EXTENSIONS = (".npy",)
+
+
+
+MOCA_STATUS_COL = "MOCA_status_or_history"
+MOCA_STATUS_CODE = "MOCA_status_code"
+
+PTID_PATTERN = re.compile(r"\d{3}_S_\d{4}")
+IMAGEID_PATTERN = re.compile(r"(?:^|_)I(\d+)(?:_|\.|$)", re.IGNORECASE)
+
+CLINICAL_COLS = [
+    "AGE_adni_merge",
+    "PTGENDER_adni_merge",
+    "PTEDUCAT_adni_merge",
+    "MOCA_final",
+    "MMSE",
+    "FAQ",
+    "ABETA",
+    "TAU",
+    "PTAU",
+    MOCA_STATUS_CODE
+]
+# -----------------------------
+# Hyperparameter Tuning Config
+# -----------------------------
+N_TRIALS = 15                 # برای شروع 20 تا 30 مناسب است؛ بعداً 50+ کنید
+TUNING_INNER_SPLITS = 2       # به دلیل هزینه‌ی بالای DenseNet + ViT
+FINAL_INNER_SPLITS = 4        # split مورد استفاده برای early stopping نهایی
+TUNING_EPOCHS = 10            # epoch کمتر برای هر trial
+TUNING_PATIENCE = 5
+OPTUNA_TIMEOUT = None         # مثلاً 60 * 60 * 12 برای 12 ساعت
+
+OPTUNA_DB_PATH = "optuna_ad_multimodal.db"
+OPTUNA_STUDY_NAME = "AD_Multimodal_Nested_CV"
+
+RESULTS_DIR = "nested_optuna_results"
+os.makedirs(RESULTS_DIR, exist_ok=True)
+
+# -----------------------------
+# Reproducibility
+# -----------------------------
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+def parse_moca_status(val):
+    if pd.isna(val):
+        return np.nan
+    text = str(val).strip()
+    if not text:
+        return np.nan
+    low = text.lower()
+    if "imputed" in low:
+        m = re.search(r"(\d+)\s+prior", low)
+        if m:
+            return float(m.group(1))   # تعداد ویزیت‌های قبلی
+        return 1.0                     # imputed ولی تعداد مشخص نیست
+    return 0.0 
+set_seed(SEED)
+class TeeLogger:
+    """نمایش خروجی در کنسول و ذخیره‌ی هم‌زمان در فایل."""
+    def __init__(self, log_path):
+        self.terminal = sys.stdout
+        self.log_file = open(log_path, "a", encoding="utf-8")
+
+    def write(self, message):
+        self.terminal.write(message)
+        self.log_file.write(message)
+        self.log_file.flush()
+
+    def flush(self):
+        self.terminal.flush()
+        self.log_file.flush()
+
+# -----------------------------
+# 9-Slice Tensor Transforms
+# -----------------------------
+class NineSliceTransform:
+    def __init__(self, is_training=True, img_size=224):
+        self.is_training = is_training
+        self.img_size = img_size
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        tensor = F.interpolate(
+            tensor,
+            size=(self.img_size, self.img_size),
+            mode="bilinear",
+            align_corners=False
+        )
+
+        if self.is_training:
+            angle = random.uniform(-5, 5)
+            tensor = self._rotate_tensor(tensor, angle)
+
+            tx = random.uniform(-0.02, 0.02) * self.img_size
+            ty = random.uniform(-0.02, 0.02) * self.img_size
+            tensor = self._translate_tensor(tensor, tx, ty)
+
+        for slice_idx in range(tensor.shape[0]):
+            mean = tensor[slice_idx].mean()
+            std = tensor[slice_idx].std() + 1e-8
+            tensor[slice_idx] = (tensor[slice_idx] - mean) / std
+
+        return tensor
+
+    def _rotate_tensor(self, tensor: torch.Tensor, angle: float) -> torch.Tensor:
+        alpha = angle * np.pi / 180.0
+        theta = torch.tensor(
+            [
+                [np.cos(alpha), -np.sin(alpha), 0],
+                [np.sin(alpha),  np.cos(alpha), 0]
+            ],
+            dtype=torch.float32
+        ).unsqueeze(0).repeat(tensor.size(0), 1, 1)
+
+        theta = theta.to(tensor.device)
+        grid = F.affine_grid(theta, tensor.size(), align_corners=False)
+        return F.grid_sample(tensor, grid, align_corners=False)
+
+    def _translate_tensor(self, tensor: torch.Tensor, tx: float, ty: float) -> torch.Tensor:
+        theta = torch.tensor(
+            [
+                [1, 0, tx / (self.img_size / 2)],
+                [0, 1, ty / (self.img_size / 2)]
+            ],
+            dtype=torch.float32
+        ).unsqueeze(0).repeat(tensor.size(0), 1, 1)
+
+        theta = theta.to(tensor.device)
+        grid = F.affine_grid(theta, tensor.size(), align_corners=False)
+        return F.grid_sample(tensor, grid, align_corners=False)
+
+
+train_transform = NineSliceTransform(is_training=True, img_size=IMG_SIZE)
+val_transform = NineSliceTransform(is_training=False, img_size=IMG_SIZE)
+
+# -----------------------------
+# Data Helpers
+# -----------------------------
+def normalize_text(value):
+    if pd.isna(value):
+        return ""
+    return str(value).strip().replace('"', "").replace("'", "")
+
+def normalize_filename(name):
+    return os.path.basename(normalize_text(name))
+
+def remove_known_extension(name):
+    name = normalize_filename(name)
+    root, ext = os.path.splitext(name)
+    if ext.lower() in VALID_EXTENSIONS or ext.lower() in (".png", ".jpg", ".jpeg"):
+        return root
+    return name
+
+def normalize_ptid(ptid):
+    text = normalize_text(ptid)
+    match = PTID_PATTERN.search(text)
+    return match.group(0) if match else ""
+
+def normalize_imageid(imageid_ext):
+    text = normalize_text(imageid_ext)
+    if not text:
+        return ""
+    if text.endswith(".0"):
+        text = text[:-2]
+    match = re.search(r"I?(\d+)", text, flags=re.IGNORECASE)
+    return match.group(1) if match else ""
+
+def normalize_label(value):
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    mapped = LABEL_MAP.get(text, text)
+    if mapped in CLASS_TO_IDX:
+        return mapped
+    return None
+
+def extract_ptid_from_name(name):
+    text = normalize_filename(name)
+    match = PTID_PATTERN.search(text)
+    return match.group(0) if match else ""
+
+def extract_imageid_from_name(name):
+    text = normalize_filename(name)
+    match = IMAGEID_PATTERN.search(text)
+    return match.group(1) if match else ""
+
+def resolve_row_ptid(row):
+    ptid = normalize_ptid(row.get("PTID", ""))
+    if ptid:
+        return ptid
+    return extract_ptid_from_name(row.get("file_name", ""))
+
+def resolve_row_imageid(row):
+    imageid = normalize_imageid(row.get("IMAGEID_ext", ""))
+    if imageid:
+        return imageid
+    return extract_imageid_from_name(row.get("file_name", ""))
+
+def infer_file_name_type(file_name):
+    base = normalize_filename(file_name)
+    if re.fullmatch(r"\d{3}_S_\d{4}_I\d+.*", base, flags=re.IGNORECASE):
+        return "short_ptid_imageid"
+    if base.upper().startswith("ADNI_") and PTID_PATTERN.search(base) and IMAGEID_PATTERN.search(base):
+        return "long_adni_name"
+    return "unknown"
+
+def collect_all_images(data_dir):
+    all_paths = []
+    for root_dir, _, files in os.walk(data_dir):
+        for file_name in files:
+            if file_name.lower().endswith(VALID_EXTENSIONS):
+                all_paths.append(os.path.join(root_dir, file_name))
+    return all_paths
+
+def build_image_indices(data_dir):
+    all_paths = collect_all_images(data_dir)
+    by_exact_filename = {}
+    by_stem_filename = {}
+    by_ptid = {}
+    by_ptid_imageid = {}
+
+    for path in all_paths:
+        base = os.path.basename(path)
+        base_norm = normalize_filename(base)
+        stem_norm = remove_known_extension(base)
+        ptid = extract_ptid_from_name(base)
+        imageid = extract_imageid_from_name(base)
+
+        by_exact_filename.setdefault(base_norm, []).append(path)
+        by_stem_filename.setdefault(stem_norm, []).append(path)
+        if ptid:
+            by_ptid.setdefault(ptid, []).append(path)
+        if ptid and imageid:
+            by_ptid_imageid.setdefault((ptid, imageid), []).append(path)
+
+    return {
+        "by_exact_filename": by_exact_filename,
+        "by_stem_filename": by_stem_filename,
+        "by_ptid": by_ptid,
+        "by_ptid_imageid": by_ptid_imageid,
+    }
+
+def choose_best_match(candidates, ptid="", imageid=""):
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    if ptid:
+        folder_matches = [
+            path for path in candidates
+            if os.path.basename(os.path.dirname(path)) == ptid
+        ]
+        if len(folder_matches) == 1:
+            return folder_matches[0]
+        if folder_matches:
+            candidates = folder_matches
+
+    if imageid:
+        token = f"I{imageid}"
+        image_matches = [
+            path for path in candidates
+            if token.lower() in os.path.basename(path).lower()
+        ]
+        if len(image_matches) == 1:
+            return image_matches[0]
+        if image_matches:
+            candidates = image_matches
+
+    return candidates[0]
+
+def find_image_path(row, indices):
+    file_name = row.get("file_name", "")
+    file_name_stem = remove_known_extension(file_name)
+    file_name_norm = file_name_stem + ".npy"
+
+    ptid = resolve_row_ptid(row)
+    imageid = resolve_row_imageid(row)
+
+    exact_matches = indices["by_exact_filename"].get(file_name_norm, [])
+    best = choose_best_match(exact_matches, ptid=ptid, imageid=imageid)
+    if best is not None:
+        return best
+
+    stem_matches = indices["by_stem_filename"].get(file_name_stem, [])
+    best = choose_best_match(stem_matches, ptid=ptid, imageid=imageid)
+    if best is not None:
+        return best
+
+    if ptid and imageid:
+        pair_matches = indices["by_ptid_imageid"].get((ptid, imageid), [])
+        best = choose_best_match(pair_matches, ptid=ptid, imageid=imageid)
+        if best is not None:
+            return best
+
+    if ptid:
+        ptid_matches = indices["by_ptid"].get(ptid, [])
+        if imageid:
+            token = f"I{imageid}"
+            filtered = [
+                path for path in ptid_matches
+                if token.lower() in os.path.basename(path).lower()
+            ]
+            best = choose_best_match(filtered, ptid=ptid, imageid=imageid)
+            if best is not None:
+                return best
+    return None
+
+def clean_biomarker(val):
+    if pd.isna(val):
+        return np.nan
+    if isinstance(val, str):
+        cleaned = re.sub(r"[<>\s,]", "", val)
+        try:
+            return float(cleaned)
+        except ValueError:
+            return np.nan
+    return float(val)
+
+def preprocess_clinical_data(df: pd.DataFrame, clinical_cols: List[str]) -> pd.DataFrame:
+    df = df.copy()
+    missing_tokens = ["", " ", "NA", "N/A", "na", "n/a", "null", "None", "none", "missing"]
+
+    for col in clinical_cols:
+        if col not in df.columns:
+            df[col] = np.nan
+    if MOCA_STATUS_COL in df.columns:
+        df[MOCA_STATUS_CODE] = df[MOCA_STATUS_COL].apply(parse_moca_status)
+    
+    df[clinical_cols] = df[clinical_cols].replace(missing_tokens, np.nan)
+
+    for col in clinical_cols:
+        if col == "PTGENDER_adni_merge":
+            df[col] = df[col].astype(str).str.strip().str.upper().map(
+                {"F": 0, "FEMALE": 0, "0": 0, "M": 1, "MALE": 1, "1": 1}
+            ).fillna(np.nan)
+        else:
+            df[col] = df[col].apply(clean_biomarker)
+
+    return df
+
+def build_samples_from_csv(csv_path, data_dir, label_column):
+    df = pd.read_csv(csv_path)
+
+    required_columns = ["file_name", label_column]
+    missing_columns = [col for col in required_columns if col not in df.columns]
+    if missing_columns:
+        raise ValueError(f"Missing columns in CSV: {missing_columns}")
+
+    df = preprocess_clinical_data(df, CLINICAL_COLS)
+
+    if "PTID" not in df.columns:
+        df["PTID"] = ""
+    if "IMAGEID_ext" not in df.columns:
+        df["IMAGEID_ext"] = ""
+
+    df["resolved_ptid"] = df.apply(resolve_row_ptid, axis=1)
+    df["resolved_imageid"] = df.apply(resolve_row_imageid, axis=1)
+    df["label_name"] = df[label_column].apply(normalize_label)
+    df["label_idx"] = df["label_name"].apply(lambda x: CLASS_TO_IDX.get(x, -1))
+
+    indices = build_image_indices(data_dir)
+    samples = []
+    missing_image_count = 0
+
+    for _, row in df.iterrows():
+        if row["label_idx"] == -1:
+            continue
+
+        image_path = find_image_path(row, indices)
+        if image_path is None:
+            missing_image_count += 1
+            continue
+
+        ptid = row["resolved_ptid"]
+        if not ptid:
+            ptid = extract_ptid_from_name(os.path.basename(image_path))
+
+        imageid = row["resolved_imageid"]
+        if not imageid:
+            imageid = extract_imageid_from_name(os.path.basename(image_path))
+
+        sample_dict = {
+            "path": image_path,
+            "label": int(row["label_idx"]),
+            "PTID": ptid,
+            "IMAGEID": imageid,
+            "source_file_name": normalize_filename(row["file_name"]),
+            "file_type": infer_file_name_type(row["file_name"]),
+        }
+
+        for col in CLINICAL_COLS:
+            sample_dict[col] = row[col]
+
+        samples.append(sample_dict)
+
+    samples_df = pd.DataFrame(samples).drop_duplicates(subset=["path", "label"])
+    print(f"Matched samples: {len(samples_df)}")
+    print(f"Rows skipped only because image not found: {missing_image_count}")
+    return samples_df
+
+# -----------------------------
+# Clinical OOF
+# -----------------------------
+def get_oof_clinical_predictions(
+    train_val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    clinical_cols: List[str],
+    label_col: str = "label",
+    n_splits: int = 5,
+    random_state: int = 42
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, XGBClassifier]:
+    train_val_probs = np.full((len(train_val_df), NUM_CLASSES), np.nan, dtype=np.float32)
+    train_val_mask = train_val_df[clinical_cols].notna().any(axis=1).values
+
+    sgkf_inner = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    X_inner = np.zeros(len(train_val_df))
+    y_inner = train_val_df[label_col].values
+    groups_inner = train_val_df["PTID"].values
+
+    for train_idx, val_idx in sgkf_inner.split(X_inner, y_inner, groups_inner):
+        fold_train = train_val_df.iloc[train_idx]
+        fold_val = train_val_df.iloc[val_idx]
+
+        fold_train_mask = fold_train[clinical_cols].notna().any(axis=1).values
+        fold_val_mask = fold_val[clinical_cols].notna().any(axis=1).values
+
+        if fold_train_mask.sum() == 0 or fold_val_mask.sum() == 0:
+            continue
+
+        X_tr = fold_train.loc[fold_train_mask, clinical_cols].values
+        y_tr = fold_train.loc[fold_train_mask, label_col].values
+        X_va = fold_val.loc[fold_val_mask, clinical_cols].values
+
+        xgb_inner = XGBClassifier(
+            objective="multi:softprob",
+            num_class=NUM_CLASSES,
+            eval_metric="mlogloss",
+            random_state=random_state,
+            n_jobs=4,
+            missing=np.nan
+        )
+        xgb_inner.fit(X_tr, y_tr)
+
+        actual_val_indices = np.where(fold_val_mask)[0]
+        val_df_global_indices = fold_val.index[actual_val_indices]
+        train_val_probs[val_df_global_indices] = xgb_inner.predict_proba(X_va)
+
+    xgb_final = XGBClassifier(
+        objective="multi:softprob",
+        num_class=NUM_CLASSES,
+        eval_metric="mlogloss",
+        random_state=random_state,
+        n_jobs=4,
+        missing=np.nan
+    )
+
+    full_train_mask = train_val_df[clinical_cols].notna().any(axis=1).values
+    if full_train_mask.sum() > 0:
+        xgb_final.fit(
+            train_val_df.loc[full_train_mask, clinical_cols].values,
+            train_val_df.loc[full_train_mask, label_col].values
+        )
+
+    test_probs = np.full((len(test_df), NUM_CLASSES), np.nan, dtype=np.float32)
+    test_mask = test_df[clinical_cols].notna().any(axis=1).values
+    if test_mask.sum() > 0:
+        test_probs[test_mask] = xgb_final.predict_proba(
+            test_df.loc[test_mask, clinical_cols].values
+        )
+
+    return train_val_probs, train_val_mask, test_probs, test_mask, xgb_final
+
+# -----------------------------
+# Dataset
+# -----------------------------
+class MultimodalMRIDataset(Dataset):
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        clinical_cols: List[str],
+        xgb_probs: np.ndarray,
+        clinical_present_mask: np.ndarray,
+        transform=None
+    ):
+        self.df = df.reset_index(drop=True)
+        self.transform = transform
+        self.xgb_probs = xgb_probs
+        self.clin_mask = clinical_present_mask.astype(np.float32)
+        self.clinical_cols = clinical_cols
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        try:
+            npy_data = np.load(row["path"])
+            img_tensor = torch.from_numpy(npy_data).float().unsqueeze(1)
+
+            if self.transform:
+                img_tensor = self.transform(img_tensor)
+
+            img_tensor = img_tensor.repeat(1, 3, 1, 1)
+        except Exception:
+            img_tensor = torch.zeros(9, 3, IMG_SIZE, IMG_SIZE, dtype=torch.float32)
+
+        probs = (
+            self.xgb_probs[idx]
+            if self.xgb_probs is not None
+            else np.full((NUM_CLASSES,), np.nan, dtype=np.float32)
+        )
+        mask = np.array([1.0], dtype=np.float32) if self.clin_mask[idx] else np.array([0.0], dtype=np.float32)
+        label = torch.tensor(row["label"], dtype=torch.long)
+
+        probs_tensor = torch.from_numpy(np.array(probs, dtype=np.float32))
+        mask_tensor = torch.from_numpy(mask)
+
+        return img_tensor, probs_tensor, mask_tensor, label
+
+# -----------------------------
+# Backbone Models
+# -----------------------------
+class SharedDenseNetFeatureExtractor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        base = models.densenet121(weights=models.DenseNet121_Weights.IMAGENET1K_V1)
+        self.features = base.features
+        self.out_dim = base.classifier.in_features
+
+        for param in self.features.parameters():
+            param.requires_grad = False
+        for param in self.features.denseblock3.parameters():
+            param.requires_grad = True
+        for param in self.features.denseblock4.parameters():
+            param.requires_grad = True
+        for param in self.features.norm5.parameters():
+            param.requires_grad = True
+
+    def forward(self, x):
+        x = self.features(x)
+        x = F.relu(x, inplace=False)
+        x = F.adaptive_avg_pool2d(x, (1, 1))
+        return torch.flatten(x, 1)
+
+class SharedViTFeatureExtractor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = timm.create_model("vit_small_patch16_224", pretrained=True, num_classes=0)
+        self.out_dim = self.backbone.num_features
+
+        for param in self.backbone.parameters():
+            param.requires_grad = False
+        for param in self.backbone.blocks[-4:].parameters():
+            param.requires_grad = True
+        for param in self.backbone.norm.parameters():
+            param.requires_grad = True
+
+    def forward(self, x):
+        return self.backbone(x)
+
+class SliceAttentionPooling(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.score = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim // 2),
+            nn.Tanh(),
+            nn.Linear(dim // 2, 1)
+        )
+
+    def forward(self, x: torch.Tensor):
+        # x: (B, 9, D)
+        attn_logits = self.score(x)
+        attn_weights = torch.softmax(attn_logits, dim=1)
+        pooled = torch.sum(x * attn_weights, dim=1)
+        return pooled, attn_weights
+class MissingClinicalEmbedding(nn.Module):
+    def __init__(self, n_probs: int, output_dim: int = 128, dropout: float = 0.15):
+        super().__init__()
+
+        self.proj = nn.Sequential(
+            nn.Linear(n_probs, output_dim),
+            nn.LayerNorm(output_dim),
+            nn.GELU(),
+            nn.Dropout(dropout)
+        )
+
+        self.missing_vector = nn.Parameter(torch.randn(1, output_dim) * 0.1)
+
+    def forward(self, clinical_proba: torch.Tensor, mask: torch.Tensor):
+        clinical_clean = torch.where(
+            torch.isnan(clinical_proba),
+            torch.zeros_like(clinical_proba),
+            clinical_proba
+        )
+
+        projected = self.proj(clinical_clean)
+        mask = mask.view(-1, 1).to(projected.dtype)
+
+        return mask * projected + (1.0 - mask) * self.missing_vector
+class GatedMultimodalFusion(nn.Module):
+    def __init__(
+        self,
+        mri_dim: int,
+        clinical_dim: int,
+        out_dim: int = 256,
+        dropout: float = 0.30
+    ):
+        super().__init__()
+
+        self.mri_proj = nn.Sequential(
+            nn.Linear(mri_dim, out_dim),
+            nn.LayerNorm(out_dim),
+            nn.GELU()
+        )
+
+        self.clin_proj = nn.Sequential(
+            nn.Linear(clinical_dim, out_dim),
+            nn.LayerNorm(out_dim),
+            nn.GELU()
+        )
+
+        self.gate = nn.Sequential(
+            nn.Linear(out_dim * 2, out_dim),
+            nn.Sigmoid()
+        )
+
+        self.out = nn.Sequential(
+            nn.LayerNorm(out_dim),
+            nn.Dropout(dropout)
+        )
+
+    def forward(self, mri_feats: torch.Tensor, clin_feats: torch.Tensor):
+        mri_proj = self.mri_proj(mri_feats)
+        clin_proj = self.clin_proj(clin_feats)
+
+        gate = self.gate(torch.cat([mri_proj, clin_proj], dim=1))
+        fused = gate * mri_proj + (1.0 - gate) * clin_proj
+
+        return self.out(fused)
+class SharedEncoderFusionModel(nn.Module):
+    def __init__(
+        self,
+        num_classes=3,
+        num_slices=9,
+        slice_proj_dim=256,
+        clinical_dim=128,
+        fusion_dim=256,
+        classifier_hidden_dim=128,
+        slice_dropout=0.15,
+        clinical_dropout=0.15,
+        fusion_dropout=0.30,
+        classifier_dropout=0.35
+    ):
+        super().__init__()
+
+        self.num_slices = num_slices
+        self.slice_proj_dim = slice_proj_dim
+
+        self.shared_cnn = SharedDenseNetFeatureExtractor()
+        self.shared_vit = SharedViTFeatureExtractor()
+
+        self.cnn_proj = nn.Sequential(
+            nn.LayerNorm(self.shared_cnn.out_dim),
+            nn.Linear(self.shared_cnn.out_dim, slice_proj_dim),
+            nn.GELU()
+        )
+
+        self.vit_proj = nn.Sequential(
+            nn.LayerNorm(self.shared_vit.out_dim),
+            nn.Linear(self.shared_vit.out_dim, slice_proj_dim),
+            nn.GELU()
+        )
+
+        self.slice_fusion = nn.Sequential(
+            nn.LayerNorm(2 * slice_proj_dim),
+            nn.Linear(2 * slice_proj_dim, slice_proj_dim),
+            nn.GELU(),
+            nn.Dropout(slice_dropout)
+        )
+
+        self.slice_attention_pool = SliceAttentionPooling(dim=slice_proj_dim)
+
+        self.clinical_embed = MissingClinicalEmbedding(
+            n_probs=num_classes,
+            output_dim=clinical_dim,
+            dropout=clinical_dropout
+        )
+
+        self.multimodal_fusion = GatedMultimodalFusion(
+            mri_dim=slice_proj_dim,
+            clinical_dim=clinical_dim,
+            out_dim=fusion_dim,
+            dropout=fusion_dropout
+        )
+
+        self.classifier = nn.Sequential(
+            nn.Linear(fusion_dim, classifier_hidden_dim),
+            nn.LayerNorm(classifier_hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(classifier_dropout),
+            nn.Linear(classifier_hidden_dim, num_classes)
+        )
+
+    def forward(self, img, clinical_proba, clin_mask):
+        batch_size, num_slices, channels, height, width = img.shape
+
+        img_flat = img.view(batch_size * num_slices, channels, height, width)
+
+        cnn_feats = self.shared_cnn(img_flat)
+        vit_feats = self.shared_vit(img_flat)
+
+        cnn_feats_proj = self.cnn_proj(cnn_feats)
+        vit_feats_proj = self.vit_proj(vit_feats)
+
+        slice_combined = torch.cat([cnn_feats_proj, vit_feats_proj], dim=1)
+        slice_fused = self.slice_fusion(slice_combined)
+
+        slice_fused = slice_fused.view(
+            batch_size,
+            num_slices,
+            self.slice_proj_dim
+        )
+
+        mri_feats, _ = self.slice_attention_pool(slice_fused)
+
+        clin_feats = self.clinical_embed(clinical_proba, clin_mask)
+
+        fused_feats = self.multimodal_fusion(mri_feats, clin_feats)
+        logits = self.classifier(fused_feats)
+
+        return logits
+
+def freeze_non_trainable_batch_norm(model):
+    for module in model.modules():
+        if isinstance(module, nn.modules.batchnorm._BatchNorm):
+            has_trainable_parameter = any(
+                parameter.requires_grad for parameter in module.parameters()
+            )
+            if not has_trainable_parameter:
+                module.eval()
+
+# -----------------------------
+# Train / Eval
+# -----------------------------
+def run_epoch(
+    model,
+    loader,
+    criterion,
+    optimizer=None,
+    max_grad_norm=5.0
+):
+    is_training = optimizer is not None
+
+    if is_training:
+        model.train()
+        freeze_non_trainable_batch_norm(model)
+    else:
+        model.eval()
+
+    total_loss = 0.0
+    all_predictions = []
+    all_labels = []
+    all_outputs = []
+
+    context = torch.enable_grad() if is_training else torch.no_grad()
+
+    with context:
+        for imgs, clin_probas, clin_masks, labels in loader:
+            imgs = imgs.to(DEVICE, non_blocking=PIN_MEMORY)
+            clin_probas = clin_probas.to(DEVICE, non_blocking=PIN_MEMORY)
+            clin_masks = clin_masks.to(DEVICE, non_blocking=PIN_MEMORY)
+            labels = labels.to(DEVICE, non_blocking=PIN_MEMORY)
+
+            if is_training:
+                optimizer.zero_grad(set_to_none=True)
+
+            outputs = model(imgs, clin_probas, clin_masks)
+            loss = criterion(outputs, labels)
+
+            if is_training:
+                loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in model.parameters() if p.requires_grad],
+                    max_norm=max_grad_norm
+                )
+
+                optimizer.step()
+
+            total_loss += loss.item() * imgs.size(0)
+
+            probs = F.softmax(outputs, dim=1)
+            predictions = torch.argmax(outputs, dim=1)
+
+            all_predictions.extend(predictions.detach().cpu().numpy())
+            all_labels.extend(labels.detach().cpu().numpy())
+            all_outputs.extend(probs.detach().cpu().numpy())
+
+    average_loss = total_loss / max(len(loader.dataset), 1)
+    acc = accuracy_score(all_labels, all_predictions)
+
+    return (
+        average_loss,
+        acc,
+        np.array(all_labels),
+        np.array(all_predictions),
+        np.array(all_outputs)
+    )
+
+
+# -----------------------------
+# Metrics
+# -----------------------------
+def calculate_detailed_metrics(y_true, y_pred):
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+    labels = [0, 1, 2]
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+
+    precision, recall, f1_per_class, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, zero_division=0
+    )
+
+    specificity = []
+    for idx in labels:
+        tp = cm[idx, idx]
+        fn = cm[idx, :].sum() - tp
+        fp = cm[:, idx].sum() - tp
+        tn = cm.sum() - tp - fp - fn
+        spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+        specificity.append(spec)
+
+    return {
+        "balanced_accuracy": bal_acc,
+        "precision_class": precision,
+        "sensitivity_class": recall,
+        "specificity_class": specificity,
+        "f1_class": f1_per_class,
+        "macro_precision": np.mean(precision),
+        "macro_f1": np.mean(f1_per_class),
+        "confusion_matrix": cm
+    }
+
+def evaluate_pairwise_metrics(y_true, y_probs):
+    pairs = [
+        ("NC", "MCI", [0, 1]),
+        ("MCI", "AD", [1, 2]),
+        ("NC", "AD", [0, 2])
+    ]
+    results = {}
+
+    for label_a, label_b, class_indices in pairs:
+        mask = np.isin(y_true, class_indices)
+        y_true_pair = y_true[mask]
+        y_probs_pair = y_probs[mask][:, class_indices]
+
+        denom = y_probs_pair.sum(axis=1, keepdims=True) + 1e-8
+        y_probs_pair = y_probs_pair / denom
+        y_pred_pair = np.where(y_probs_pair[:, 1] > 0.5, class_indices[1], class_indices[0])
+
+        acc = accuracy_score(y_true_pair, y_pred_pair)
+        f1 = f1_score(y_true_pair, y_pred_pair, average="macro", zero_division=0)
+
+        y_true_binary = np.where(y_true_pair == class_indices[1], 1, 0)
+        auc = roc_auc_score(y_true_binary, y_probs_pair[:, 1])
+
+        results[f"{label_a}_vs_{label_b}"] = {"Acc": acc, "F1": f1, "AUC": auc}
+
+    return results
+def suggest_hyperparameters(trial: optuna.Trial):
+    """
+    فضای جست‌وجوی پویا برای Optuna.
+    این فضا configهای ثابت نیست؛ Optuna از بازه‌ها نمونه‌برداری می‌کند.
+    """
+
+    params = {
+        # Architecture
+        "slice_proj_dim": trial.suggest_categorical(
+            "slice_proj_dim",
+            [128, 192, 256, 320]
+        ),
+
+        "clinical_dim": trial.suggest_categorical(
+            "clinical_dim",
+            [64, 96, 128, 160]
+        ),
+
+        "fusion_dim": trial.suggest_categorical(
+            "fusion_dim",
+            [128, 192, 256, 320]
+        ),
+
+        "classifier_hidden_dim": trial.suggest_categorical(
+            "classifier_hidden_dim",
+            [64, 96, 128, 192]
+        ),
+
+        # Dropouts
+        "slice_dropout": trial.suggest_float(
+            "slice_dropout", 0.05, 0.35
+        ),
+
+        "clinical_dropout": trial.suggest_float(
+            "clinical_dropout", 0.05, 0.35
+        ),
+
+        "fusion_dropout": trial.suggest_float(
+            "fusion_dropout", 0.10, 0.50
+        ),
+
+        "classifier_dropout": trial.suggest_float(
+            "classifier_dropout", 0.10, 0.60
+        ),
+
+        # Optimization
+        "head_lr": trial.suggest_float(
+            "head_lr", 1e-5, 2e-4, log=True
+        ),
+
+        "backbone_lr_multiplier": trial.suggest_float(
+            "backbone_lr_multiplier", 0.03, 0.50, log=True
+        ),
+
+        "weight_decay": trial.suggest_float(
+            "weight_decay", 1e-6, 5e-2, log=True
+        ),
+
+        "eta_min": trial.suggest_float(
+            "eta_min", 1e-7, 5e-6, log=True
+        ),
+
+        # Classification loss
+        "label_smoothing": trial.suggest_float(
+            "label_smoothing", 0.0, 0.15
+        ),
+
+        # شدت اعمال class-weight از روی فراوانی کلاس‌ها
+        "class_weight_power": trial.suggest_float(
+            "class_weight_power", 0.0, 1.0
+        ),
+
+        # Gradient clipping
+        "max_grad_norm": trial.suggest_float(
+            "max_grad_norm", 1.0, 10.0
+        ),
+    }
+
+    # فضای شرطی:
+    # اگر dropout کلاسفایر زیاد باشد، معمولاً head کوچک‌تر بهتر است.
+    if params["classifier_dropout"] >= 0.45:
+        params["classifier_hidden_dim"] = trial.suggest_categorical(
+            "classifier_hidden_dim_high_dropout",
+            [64, 96, 128]
+        )
+
+    return params
+def make_class_weights(y_train, power=0.5):
+    """
+    وزن کلاس‌ها فقط با استفاده از training split ساخته می‌شود.
+    power=0 یعنی بدون وزن‌دهی.
+    power=1 یعنی inverse-frequency کامل.
+    """
+
+    counts = np.bincount(y_train, minlength=NUM_CLASSES).astype(np.float32)
+    counts = np.maximum(counts, 1.0)
+
+    weights = (counts.sum() / (NUM_CLASSES * counts)) ** power
+    weights = weights / weights.mean()
+
+    return torch.tensor(
+        weights,
+        dtype=torch.float32,
+        device=DEVICE
+    )
+def make_class_weights(y_train, power=0.5):
+    """
+    وزن کلاس‌ها فقط با استفاده از training split ساخته می‌شود.
+    power=0 یعنی بدون وزن‌دهی.
+    power=1 یعنی inverse-frequency کامل.
+    """
+
+    counts = np.bincount(y_train, minlength=NUM_CLASSES).astype(np.float32)
+    counts = np.maximum(counts, 1.0)
+
+    weights = (counts.sum() / (NUM_CLASSES * counts)) ** power
+    weights = weights / weights.mean()
+
+    return torch.tensor(
+        weights,
+        dtype=torch.float32,
+        device=DEVICE
+    )
+def build_model_from_params(params):
+    model = SharedEncoderFusionModel(
+        num_classes=NUM_CLASSES,
+        num_slices=9,
+        slice_proj_dim=params["slice_proj_dim"],
+        clinical_dim=params["clinical_dim"],
+        fusion_dim=params["fusion_dim"],
+        classifier_hidden_dim=params["classifier_hidden_dim"],
+        slice_dropout=params["slice_dropout"],
+        clinical_dropout=params["clinical_dropout"],
+        fusion_dropout=params["fusion_dropout"],
+        classifier_dropout=params["classifier_dropout"]
+    ).to(DEVICE)
+
+    return model
+def build_optimizer(model, params):
+    """
+    LR بک‌بون کوچک‌تر از LR لایه‌های fusion/head است.
+    """
+
+    head_lr = params["head_lr"]
+    backbone_lr = head_lr * params["backbone_lr_multiplier"]
+
+    optimizer = optim.AdamW(
+        [
+            {
+                "params": model.shared_cnn.features.denseblock3.parameters(),
+                "lr": backbone_lr
+            },
+            {
+                "params": model.shared_cnn.features.denseblock4.parameters(),
+                "lr": backbone_lr
+            },
+            {
+                "params": model.shared_cnn.features.norm5.parameters(),
+                "lr": backbone_lr
+            },
+            {
+                "params": model.shared_vit.backbone.blocks[-4:].parameters(),
+                "lr": backbone_lr
+            },
+            {
+                "params": model.shared_vit.backbone.norm.parameters(),
+                "lr": backbone_lr
+            },
+            {
+                "params": model.cnn_proj.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.vit_proj.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.slice_fusion.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.slice_attention_pool.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.clinical_embed.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.multimodal_fusion.parameters(),
+                "lr": head_lr
+            },
+            {
+                "params": model.classifier.parameters(),
+                "lr": head_lr
+            },
+        ],
+        weight_decay=params["weight_decay"]
+    )
+
+    return optimizer
+def train_one_inner_split(
+    train_df,
+    val_df,
+    train_probs,
+    train_present_mask,
+    val_probs,
+    val_present_mask,
+    params,
+    epochs,
+    patience,
+    trial=None,
+    fold_number=0
+):
+    train_dataset = MultimodalMRIDataset(
+        train_df,
+        CLINICAL_COLS,
+        train_probs,
+        train_present_mask,
+        transform=train_transform
+    )
+
+    val_dataset = MultimodalMRIDataset(
+        val_df,
+        CLINICAL_COLS,
+        val_probs,
+        val_present_mask,
+        transform=val_transform
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=PIN_MEMORY,
+        drop_last=False
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=PIN_MEMORY,
+        drop_last=False
+    )
+
+    model = build_model_from_params(params)
+
+    class_weights = make_class_weights(
+        train_df["label"].values,
+        power=params["class_weight_power"]
+    )
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights,
+        label_smoothing=params["label_smoothing"]
+    )
+
+    optimizer = build_optimizer(model, params)
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=params["eta_min"]
+    )
+
+    best_f1 = -1.0
+    best_weights = copy.deepcopy(model.state_dict())
+    patience_counter = 0
+
+    for epoch in range(epochs):
+        train_loss, train_acc, _, _, _ = run_epoch(
+            model=model,
+            loader=train_loader,
+            criterion=criterion,
+            optimizer=optimizer,
+            max_grad_norm=params["max_grad_norm"]
+        )
+
+        val_loss, val_acc, y_val, pred_val, _ = run_epoch(
+            model=model,
+            loader=val_loader,
+            criterion=criterion
+        )
+
+        val_f1 = f1_score(
+            y_val,
+            pred_val,
+            average="macro",
+            zero_division=0
+        )
+
+        scheduler.step()
+
+        if val_f1 > best_f1 + 1e-6:
+            best_f1 = val_f1
+            best_weights = copy.deepcopy(model.state_dict())
+            patience_counter = 0
+        else:
+            patience_counter += 1
+
+        if trial is not None:
+            trial.report(val_f1, step=fold_number * epochs + epoch)
+
+            if trial.should_prune():
+                del model
+                gc.collect()
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                raise optuna.TrialPruned()
+
+        if patience_counter >= patience:
+            break
+
+    model.load_state_dict(best_weights)
+
+    del model
+    gc.collect()
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return best_f1
+def create_optuna_objective(train_val_df, outer_fold_id):
+    """
+    Optuna فقط train_val مربوط به outer fold را می‌بیند.
+    outer-test به هیچ عنوان وارد tuning نمی‌شود.
+    """
+
+    def objective(trial: optuna.Trial):
+        set_seed(SEED + outer_fold_id * 1000 + trial.number)
+
+        params = suggest_hyperparameters(trial)
+
+        inner_sgkf = StratifiedGroupKFold(
+            n_splits=TUNING_INNER_SPLITS,
+            shuffle=True,
+            random_state=SEED + trial.number
+        )
+
+        X_inner = np.zeros(len(train_val_df))
+        y_inner = train_val_df["label"].values
+        groups_inner = train_val_df["PTID"].values
+
+        fold_scores = []
+
+        for inner_fold, (train_idx, val_idx) in enumerate(
+            inner_sgkf.split(X_inner, y_inner, groups_inner)
+        ):
+            train_df = train_val_df.iloc[train_idx].reset_index(drop=True)
+            val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
+
+            # Clinical predictions:
+            # train samples -> OOF probability
+            # validation samples -> trained فقط روی train split
+            train_probs_all, train_mask_all, val_probs, val_mask, _ = (
+                get_oof_clinical_predictions(
+                    train_val_df=train_df,
+                    test_df=val_df,
+                    clinical_cols=CLINICAL_COLS,
+                    label_col="label",
+                    n_splits=min(3, TUNING_INNER_SPLITS),
+                    random_state=SEED + trial.number + inner_fold
+                )
+            )
+
+            score = train_one_inner_split(
+                train_df=train_df,
+                val_df=val_df,
+                train_probs=train_probs_all,
+                train_present_mask=train_mask_all,
+                val_probs=val_probs,
+                val_present_mask=val_mask,
+                params=params,
+                epochs=TUNING_EPOCHS,
+                patience=TUNING_PATIENCE,
+                trial=trial,
+                fold_number=inner_fold
+            )
+
+            fold_scores.append(score)
+
+            current_mean = float(np.mean(fold_scores))
+            trial.set_user_attr(
+                f"inner_fold_{inner_fold + 1}_macro_f1",
+                float(score)
+            )
+
+            trial.report(
+                current_mean,
+                step=(inner_fold + 1) * TUNING_EPOCHS
+            )
+
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
+        mean_score = float(np.mean(fold_scores))
+        std_score = float(np.std(fold_scores))
+
+        trial.set_user_attr("mean_inner_macro_f1", mean_score)
+        trial.set_user_attr("std_inner_macro_f1", std_score)
+
+        print(
+            f"[Outer Fold {outer_fold_id}] Trial={trial.number:03d} | "
+            f"Mean Inner Macro-F1={mean_score:.4f} ± {std_score:.4f}"
+        )
+
+        return mean_score
+
+    return objective
+
+# -----------------------------
+# Main
+# -----------------------------
+def main():
+    set_seed(SEED)
+
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = os.path.join(RESULTS_DIR, f"training_log_{run_id}.txt")
+
+    sys.stdout = TeeLogger(log_path)
+
+    print("=" * 100)
+    print("Nested StratifiedGroupKFold + Optuna for Multimodal AD Classification")
+    print("=" * 100)
+    print(f"Device: {DEVICE}")
+    print(f"Results directory: {RESULTS_DIR}")
+    print(f"Log file: {log_path}")
+
+    samples_df = build_samples_from_csv(CSV_PATH, DATA_DIR, LABEL_COLUMN)
+
+    print(f"Total matched samples after cleanup: {len(samples_df)}")
+    print(samples_df["label"].value_counts().sort_index())
+
+    if len(samples_df) == 0:
+        raise ValueError("هیچ نمونه‌ی متناظری یافت نشد. مسیرها و پسوند فایل‌ها را بررسی کنید.")
+
+    outer_sgkf = StratifiedGroupKFold(
+        n_splits=N_OUTER_SPLITS,
+        shuffle=True,
+        random_state=SEED
+    )
+
+    X_all = np.zeros(len(samples_df))
+    y_all = samples_df["label"].values
+    groups_all = samples_df["PTID"].values
+
+    outer_results = []
+    all_oof_true = []
+    all_oof_pred = []
+    all_oof_probs = []
+
+    best_params_per_fold = []
+
+    print(f"\n--- Starting Nested {N_OUTER_SPLITS}-Fold CV with Optuna ---")
+
+    for fold, (train_val_idx, test_idx) in enumerate(
+        outer_sgkf.split(X_all, y_all, groups_all),
+        start=1
+    ):
+        print("\n" + "=" * 110)
+        print(f"OUTER FOLD {fold}/{N_OUTER_SPLITS}")
+        print("=" * 110)
+
+        train_val_df = samples_df.iloc[train_val_idx].reset_index(drop=True)
+        test_df = samples_df.iloc[test_idx].reset_index(drop=True)
+
+        print(f"Outer train_val samples: {len(train_val_df)}")
+        print(f"Outer test samples: {len(test_df)}")
+        print(f"Train subjects: {train_val_df['PTID'].nunique()}")
+        print(f"Test subjects: {test_df['PTID'].nunique()}")
+
+        # ----------------------------------------------------------
+        # Step 1: Optuna Hyperparameter Tuning only on outer train_val
+        # ----------------------------------------------------------
+        fold_study_name = f"{OPTUNA_STUDY_NAME}_outer_fold_{fold}"
+
+        storage_url = f"sqlite:///{OPTUNA_DB_PATH}"
+
+        study = optuna.create_study(
+            study_name=fold_study_name,
+            storage=storage_url,
+            load_if_exists=True,
+            direction="maximize",
+            sampler=TPESampler(
+                seed=SEED + fold,
+                multivariate=True,
+                group=True
+            ),
+            pruner=MedianPruner(
+                n_startup_trials=5,
+                n_warmup_steps=5,
+                interval_steps=1
+            )
+        )
+
+        objective = create_optuna_objective(
+            train_val_df=train_val_df,
+            outer_fold_id=fold
+        )
+
+        print(f"\n[Optuna] Starting tuning for outer fold {fold}...")
+
+        study.optimize(
+            objective,
+            n_trials=N_TRIALS,
+            timeout=OPTUNA_TIMEOUT,
+            gc_after_trial=True,
+            show_progress_bar=False
+        )
+
+        best_params = study.best_trial.params.copy()
+
+        # پارامتر شرطی را در صورت وجود به نام مورد انتظار مدل منتقل می‌کنیم
+        if "classifier_hidden_dim_high_dropout" in best_params:
+            best_params["classifier_hidden_dim"] = best_params[
+                "classifier_hidden_dim_high_dropout"
+            ]
+
+        best_params_per_fold.append({
+            "outer_fold": fold,
+            "best_inner_macro_f1": study.best_value,
+            **best_params
+        })
+
+        print("\n[Optuna Finished]")
+        print(f"Best Trial Number: {study.best_trial.number}")
+        print(f"Best Inner Macro-F1: {study.best_value:.4f}")
+
+        print("\nBest Hyperparameters:")
+        for key, value in best_params.items():
+            print(f"  {key}: {value}")
+
+        with open(
+            os.path.join(RESULTS_DIR, f"best_params_outer_fold_{fold}.json"),
+            "w",
+            encoding="utf-8"
+        ) as f:
+            json.dump(best_params, f, indent=4)
+
+        # ----------------------------------------------------------
+        # Step 2: final train/validation split within outer training set
+        # ----------------------------------------------------------
+        final_inner_sgkf = StratifiedGroupKFold(
+            n_splits=FINAL_INNER_SPLITS,
+            shuffle=True,
+            random_state=SEED + fold
+        )
+
+        X_inner = np.zeros(len(train_val_df))
+        y_inner = train_val_df["label"].values
+        groups_inner = train_val_df["PTID"].values
+
+        final_train_idx, final_val_idx = next(
+            final_inner_sgkf.split(X_inner, y_inner, groups_inner)
+        )
+
+        train_df = train_val_df.iloc[final_train_idx].reset_index(drop=True)
+        val_df = train_val_df.iloc[final_val_idx].reset_index(drop=True)
+
+        print("\nFinal training split:")
+        print(f"  Train samples: {len(train_df)}")
+        print(f"  Validation samples: {len(val_df)}")
+        print(f"  Test samples: {len(test_df)}")
+
+        # ----------------------------------------------------------
+        # Clinical OOF:
+        # train -> OOF
+        # val/test -> XGB fitted فقط روی final train
+        # ----------------------------------------------------------
+        train_probs, train_present_mask, val_probs, val_present_mask, xgb_final = (
+            get_oof_clinical_predictions(
+                train_val_df=train_df,
+                test_df=val_df,
+                clinical_cols=CLINICAL_COLS,
+                label_col="label",
+                n_splits=4,
+                random_state=SEED + fold
+            )
+        )
+
+        test_probs = np.full(
+            (len(test_df), NUM_CLASSES),
+            np.nan,
+            dtype=np.float32
+        )
+
+        test_mask = test_df[CLINICAL_COLS].notna().any(axis=1).values
+
+        if test_mask.sum() > 0:
+            test_probs[test_mask] = xgb_final.predict_proba(
+                test_df.loc[test_mask, CLINICAL_COLS].values
+            )
+
+        train_dataset = MultimodalMRIDataset(
+            train_df,
+            CLINICAL_COLS,
+            train_probs,
+            train_present_mask,
+            transform=train_transform
+        )
+
+        val_dataset = MultimodalMRIDataset(
+            val_df,
+            CLINICAL_COLS,
+            val_probs,
+            val_present_mask,
+            transform=val_transform
+        )
+
+        test_dataset = MultimodalMRIDataset(
+            test_df,
+            CLINICAL_COLS,
+            test_probs,
+            test_mask,
+            transform=val_transform
+        )
+
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=True,
+            num_workers=0,
+            pin_memory=PIN_MEMORY,
+            drop_last=False
+        )
+
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=PIN_MEMORY,
+            drop_last=False
+        )
+
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=PIN_MEMORY,
+            drop_last=False
+        )
+
+        # ----------------------------------------------------------
+        # Step 3: Final model training using best Optuna parameters
+        # ----------------------------------------------------------
+        model = build_model_from_params(best_params)
+
+        class_weights = make_class_weights(
+            train_df["label"].values,
+            power=best_params["class_weight_power"]
+        )
+
+        criterion = nn.CrossEntropyLoss(
+            weight=class_weights,
+            label_smoothing=best_params["label_smoothing"]
+        )
+
+        optimizer = build_optimizer(model, best_params)
+
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=EPOCHS,
+            eta_min=best_params["eta_min"]
+        )
+
+        best_validation_macro_f1 = -1.0
+        best_model_weights = copy.deepcopy(model.state_dict())
+        patience_counter = 0
+
+        fold_checkpoint_path = os.path.join(
+            RESULTS_DIR,
+            f"best_nested_optuna_fusion_fold_{fold}.pth"
+        )
+
+        history_rows = []
+
+        print("\n[Final Training with Best Hyperparameters]")
+
+        for epoch in range(EPOCHS):
+            train_loss, train_accuracy, _, _, _ = run_epoch(
+                model=model,
+                loader=train_loader,
+                criterion=criterion,
+                optimizer=optimizer,
+                max_grad_norm=best_params["max_grad_norm"]
+            )
+
+            val_loss, val_accuracy, val_labels, val_predictions, _ = run_epoch(
+                model=model,
+                loader=val_loader,
+                criterion=criterion
+            )
+
+            val_macro_f1 = f1_score(
+                val_labels,
+                val_predictions,
+                average="macro",
+                zero_division=0
+            )
+
+            scheduler.step()
+
+            current_lr = optimizer.param_groups[-1]["lr"]
+
+            history_rows.append({
+                "fold": fold,
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "train_accuracy": train_accuracy,
+                "val_loss": val_loss,
+                "val_accuracy": val_accuracy,
+                "val_macro_f1": val_macro_f1,
+                "head_lr_current": current_lr
+            })
+
+            print(
+                f"Fold {fold:02d} | Epoch {epoch + 1:02d}/{EPOCHS} | "
+                f"Train Loss={train_loss:.4f} | Train Acc={train_accuracy:.4f} | "
+                f"Val Loss={val_loss:.4f} | Val Acc={val_accuracy:.4f} | "
+                f"Val Macro-F1={val_macro_f1:.4f}"
+            )
+
+            if val_macro_f1 > best_validation_macro_f1 + 1e-6:
+                best_validation_macro_f1 = val_macro_f1
+                best_model_weights = copy.deepcopy(model.state_dict())
+                torch.save(best_model_weights, fold_checkpoint_path)
+                patience_counter = 0
+            else:
+                patience_counter += 1
+
+            if patience_counter >= EARLY_STOPPING_PATIENCE:
+                print(f"Early stopping triggered at epoch {epoch + 1}")
+                break
+
+        history_df = pd.DataFrame(history_rows)
+        history_df.to_csv(
+            os.path.join(RESULTS_DIR, f"training_history_fold_{fold}.csv"),
+            index=False
+        )
+
+        # ----------------------------------------------------------
+        # Step 4: Outer-test evaluation (فقط یک بار)
+        # ----------------------------------------------------------
+        model.load_state_dict(torch.load(fold_checkpoint_path, map_location=DEVICE))
+
+        test_loss, test_accuracy, y_true_test, y_pred_test, y_probs_test = run_epoch(
+            model=model,
+            loader=test_loader,
+            criterion=criterion
+        )
+
+        test_macro_f1 = f1_score(
+            y_true_test,
+            y_pred_test,
+            average="macro",
+            zero_division=0
+        )
+
+        y_true_bin = label_binarize(
+            y_true_test,
+            classes=[0, 1, 2]
+        )
+
+        try:
+            test_macro_auc = roc_auc_score(
+                y_true_bin,
+                y_probs_test,
+                average="macro",
+                multi_class="ovr"
+            )
+        except ValueError:
+            test_macro_auc = np.nan
+
+        detailed = calculate_detailed_metrics(
+            y_true_test,
+            y_pred_test
+        )
+
+        print("\n" + "-" * 80)
+        print(f"[OUTER FOLD {fold} TEST RESULTS]")
+        print(
+            f"Test Loss={test_loss:.4f} | "
+            f"Accuracy={test_accuracy:.4f} | "
+            f"Balanced Accuracy={detailed['balanced_accuracy']:.4f} | "
+            f"Macro-F1={test_macro_f1:.4f} | "
+            f"Macro-AUC={test_macro_auc:.4f}"
+        )
+        print("-" * 80)
+
+        print("Confusion Matrix:")
+        print(detailed["confusion_matrix"])
+
+        all_oof_true.extend(y_true_test.tolist())
+        all_oof_pred.extend(y_pred_test.tolist())
+        all_oof_probs.append(y_probs_test)
+
+        outer_results.append({
+            "fold": fold,
+            "best_inner_macro_f1": study.best_value,
+            "test_loss": test_loss,
+            "accuracy": test_accuracy,
+            "balanced_accuracy": detailed["balanced_accuracy"],
+            "macro_precision": detailed["macro_precision"],
+            "macro_f1": test_macro_f1,
+            "macro_auc": test_macro_auc,
+            "precision_NC": detailed["precision_class"][0],
+            "precision_MCI": detailed["precision_class"][1],
+            "precision_AD": detailed["precision_class"][2],
+            "sens_NC": detailed["sensitivity_class"][0],
+            "sens_MCI": detailed["sensitivity_class"][1],
+            "sens_AD": detailed["sensitivity_class"][2],
+            "spec_NC": detailed["specificity_class"][0],
+            "spec_MCI": detailed["specificity_class"][1],
+            "spec_AD": detailed["specificity_class"][2],
+            "f1_NC": detailed["f1_class"][0],
+            "f1_MCI": detailed["f1_class"][1],
+            "f1_AD": detailed["f1_class"][2]
+        })
+
+        del model
+        gc.collect()
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # ==============================================================
+    # Save fold-level results
+    # ==============================================================
+    outer_results_df = pd.DataFrame(outer_results)
+    outer_results_path = os.path.join(
+        RESULTS_DIR,
+        "nested_cv_outer_fold_results.csv"
+    )
+    outer_results_df.to_csv(outer_results_path, index=False)
+
+    best_params_df = pd.DataFrame(best_params_per_fold)
+    best_params_path = os.path.join(
+        RESULTS_DIR,
+        "best_optuna_params_per_outer_fold.csv"
+    )
+    best_params_df.to_csv(best_params_path, index=False)
+
+    print("\n[Saved]")
+    print(f"Per-fold metrics: {outer_results_path}")
+    print(f"Best hyperparameters per fold: {best_params_path}")
+
+    # ==============================================================
+    # Overall OOF metrics
+    # ==============================================================
+    all_oof_true = np.asarray(all_oof_true)
+    all_oof_pred = np.asarray(all_oof_pred)
+    all_oof_probs = np.vstack(all_oof_probs)
+
+    oof_cm = confusion_matrix(
+        all_oof_true,
+        all_oof_pred,
+        labels=[0, 1, 2]
+    )
+
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(
+        oof_cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=CLASS_NAMES,
+        yticklabels=CLASS_NAMES
+    )
+
+    plt.xlabel("Predicted class")
+    plt.ylabel("True class")
+    plt.title("Nested CV Out-of-Fold Confusion Matrix")
+
+    plt.tight_layout()
+
+    cm_path = os.path.join(
+        RESULTS_DIR,
+        "nested_optuna_oof_confusion_matrix.png"
+    )
+
+    plt.savefig(cm_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"OOF confusion matrix saved: {cm_path}")
+
+    # ==============================================================
+    # Summary
+    # ==============================================================
+    print("\n" + "=" * 35 + " FINAL NESTED CV RESULTS " + "=" * 35)
+
+    metrics_to_report = [
+        "accuracy",
+        "balanced_accuracy",
+        "macro_precision",
+        "macro_f1",
+        "macro_auc",
+        "precision_NC",
+        "precision_MCI",
+        "precision_AD",
+        "sens_NC",
+        "sens_MCI",
+        "sens_AD",
+        "spec_NC",
+        "spec_MCI",
+        "spec_AD",
+        "f1_NC",
+        "f1_MCI",
+        "f1_AD"
+    ]
+
+    for metric in metrics_to_report:
+        values = outer_results_df[metric].dropna().values
+
+        mean_val = np.mean(values)
+        std_val = np.std(values)
+
+        ci_error = 1.96 * (std_val / np.sqrt(len(values)))
+
+        print(
+            f"{metric:22s}: "
+            f"{mean_val:.4f} ± {std_val:.4f} | "
+            f"95% CI: [{mean_val - ci_error:.4f}, {mean_val + ci_error:.4f}]"
+        )
+
+    print("\n" + "=" * 35 + " BEST PARAMETER FREQUENCY " + "=" * 35)
+
+    for column in [
+        "slice_proj_dim",
+        "clinical_dim",
+        "fusion_dim",
+        "classifier_hidden_dim"
+    ]:
+        if column in best_params_df.columns:
+            print(f"\n{column}:")
+            print(best_params_df[column].value_counts())
+
+    print("\nNested CV + Optuna process completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
